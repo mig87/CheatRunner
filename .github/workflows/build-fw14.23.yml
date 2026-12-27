@@ -10,7 +10,7 @@ name: Build CheatRunner with FW 14.23 SDK support
       sdk_commit:
         description: "PS5 Payload SDK commit containing 14.23 support"
         required: true
-        default: "dfcd88c"
+        default: "dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0"
 
 permissions:
   contents: read
@@ -29,7 +29,36 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential git make cmake ninja-build wget python3 \
-            clang-18 lld-18 llvm-18-dev
+            clang-18 lld-18 llvm-18 llvm-18-dev
+
+      - name: Resolve LLVM 18 to an absolute executable path
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_CONFIG="$(command -v llvm-config-18 || true)"
+          if [[ -z "$LLVM_CONFIG" && -x /usr/lib/llvm-18/bin/llvm-config ]]; then
+            LLVM_CONFIG="/usr/lib/llvm-18/bin/llvm-config"
+          fi
+          if [[ -z "$LLVM_CONFIG" || ! -x "$LLVM_CONFIG" ]]; then
+            echo "ERROR: llvm-config-18 was not installed or is not executable." >&2
+            exit 1
+          fi
+
+          LLVM_CONFIG="$(readlink -f "$LLVM_CONFIG")"
+          LLVM_BINDIR="$("$LLVM_CONFIG" --bindir)"
+          if [[ -z "$LLVM_BINDIR" || ! -x "$LLVM_BINDIR/clang" || ! -x "$LLVM_BINDIR/ld.lld" ]]; then
+            echo "ERROR: LLVM reported an invalid bindir: '$LLVM_BINDIR'" >&2
+            "$LLVM_CONFIG" --version || true
+            exit 1
+          fi
+
+          echo "LLVM_CONFIG=$LLVM_CONFIG" >> "$GITHUB_ENV"
+          echo "$LLVM_BINDIR" >> "$GITHUB_PATH"
+          echo "Resolved LLVM_CONFIG=$LLVM_CONFIG"
+          echo "Resolved LLVM_BINDIR=$LLVM_BINDIR"
+          "$LLVM_CONFIG" --version
+          "$LLVM_BINDIR/clang" --version | head -n 1
+          "$LLVM_BINDIR/ld.lld" --version | head -n 1
 
       - name: Check out PS5 Payload SDK
         uses: actions/checkout@v4
@@ -39,21 +68,37 @@ jobs:
           path: ps5-payload-sdk-source
 
       - name: Build and install PS5 Payload SDK
-        env:
-          LLVM_CONFIG: llvm-config-18
+        shell: bash
         run: |
+          set -euo pipefail
+          : "${LLVM_CONFIG:?LLVM_CONFIG was not exported by the LLVM resolution step}"
           SDK_DIR="$RUNNER_TEMP/ps5-payload-sdk"
           mkdir -p "$SDK_DIR"
+
+          echo "Using LLVM_CONFIG=$LLVM_CONFIG"
+          echo "LLVM bindir: $("$LLVM_CONFIG" --bindir)"
           make -C ps5-payload-sdk-source DESTDIR="$SDK_DIR" install
+
           export PS5_PAYLOAD_SDK="$SDK_DIR"
           echo "PS5_PAYLOAD_SDK=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "LLVM_CONFIG=$LLVM_CONFIG" >> "$GITHUB_ENV"
+
+          echo "Checking the SDK's LLVM dispatcher before libc++ build..."
+          SDK_LLVM_BINDIR="$("$SDK_DIR/bin/prospero-llvm-config" --bindir)"
+          echo "SDK LLVM bindir: $SDK_LLVM_BINDIR"
+          test -n "$SDK_LLVM_BINDIR"
+          test -x "$SDK_LLVM_BINDIR/clang"
+          test -x "$SDK_LLVM_BINDIR/ld.lld"
+          "$SDK_DIR/bin/clang" --version | head -n 1
+          "$SDK_DIR/bin/prospero-clang" --version | head -n 1
+
           ./ps5-payload-sdk-source/libcxx.sh
-          test -x "$SDK_DIR/bin/prospero-clang"
           test -f "$SDK_DIR/target/lib/libkernel_sys.so"
+          test -f "$SDK_DIR/target/include/c++/v1/vector"
 
       - name: Prefer the explicitly pinned SDK
+        shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
           makefile = Path("Makefile")
@@ -86,7 +131,9 @@ jobs:
         run: ./build-cheatrunner.sh --clean --jobs 4
 
       - name: Record build identity and checksum
+        shell: bash
         run: |
+          set -euo pipefail
           cp build-make/CheatRunner.elf CheatRunner-14.23.elf
           sha256sum CheatRunner-14.23.elf | tee CheatRunner-14.23.elf.sha256
           {
