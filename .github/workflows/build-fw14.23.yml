@@ -1,0 +1,107 @@
+name: Build CheatRunner with FW 14.23 SDK support
+
+"on":
+  workflow_dispatch:
+    inputs:
+      cheatrunner_ref:
+        description: "CheatRunner branch or tag"
+        required: true
+        default: "main"
+      sdk_commit:
+        description: "PS5 Payload SDK commit containing 14.23 support"
+        required: true
+        default: "dfcd88c"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out CheatRunner
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.cheatrunner_ref }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git make cmake ninja-build wget python3 \
+            clang-18 lld-18 llvm-18-dev
+
+      - name: Check out PS5 Payload SDK
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          ref: ${{ inputs.sdk_commit }}
+          path: ps5-payload-sdk-source
+
+      - name: Build and install PS5 Payload SDK
+        env:
+          LLVM_CONFIG: llvm-config-18
+        run: |
+          SDK_DIR="$RUNNER_TEMP/ps5-payload-sdk"
+          mkdir -p "$SDK_DIR"
+          make -C ps5-payload-sdk-source DESTDIR="$SDK_DIR" install
+          export PS5_PAYLOAD_SDK="$SDK_DIR"
+          echo "PS5_PAYLOAD_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=$LLVM_CONFIG" >> "$GITHUB_ENV"
+          ./ps5-payload-sdk-source/libcxx.sh
+          test -x "$SDK_DIR/bin/prospero-clang"
+          test -f "$SDK_DIR/target/lib/libkernel_sys.so"
+
+      - name: Prefer the explicitly pinned SDK
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          makefile = Path("Makefile")
+          s = makefile.read_text()
+          old = (
+              "  $(wildcard /opt/ps5-payload-sdk/toolchain/prospero.cmake) \\\n"
+              "  $(wildcard $(PS5_PAYLOAD_SDK)/toolchain/prospero.cmake) \\\n"
+          )
+          new = (
+              "  $(wildcard $(PS5_PAYLOAD_SDK)/toolchain/prospero.cmake) \\\n"
+              "  $(wildcard /opt/ps5-payload-sdk/toolchain/prospero.cmake) \\\n"
+          )
+          if old not in s:
+              raise SystemExit("Makefile SDK lookup order changed; refusing an ambiguous build.")
+          makefile.write_text(s.replace(old, new, 1))
+
+          helper = Path("build-cheatrunner.sh")
+          s = helper.read_text()
+          old = 'for dir in /opt/ps5-payload-sdk "${PS5_PAYLOAD_SDK:-}"'
+          new = 'for dir in "${PS5_PAYLOAD_SDK:-}" /opt/ps5-payload-sdk'
+          if old not in s:
+              raise SystemExit("Build helper SDK lookup order changed; refusing an ambiguous build.")
+          helper.write_text(s.replace(old, new, 1))
+          PY
+
+      - name: Run host tests
+        run: make test
+
+      - name: Build CheatRunner ELF
+        run: ./build-cheatrunner.sh --clean --jobs 4
+
+      - name: Record build identity and checksum
+        run: |
+          cp build-make/CheatRunner.elf CheatRunner-14.23.elf
+          sha256sum CheatRunner-14.23.elf | tee CheatRunner-14.23.elf.sha256
+          {
+            echo "CheatRunner commit: $(git rev-parse HEAD)"
+            echo "SDK commit: $(git -C ps5-payload-sdk-source rev-parse HEAD)"
+            echo "CheatRunner version: $(sed -n 's/^VERSION := *//p' Makefile | head -n1)"
+          } > build-info.txt
+          cat build-info.txt
+
+      - name: Upload ELF and build record
+        uses: actions/upload-artifact@v4
+        with:
+          name: CheatRunner-14.23
+          path: |
+            CheatRunner-14.23.elf
+            CheatRunner-14.23.elf.sha256
+            build-info.txt
+          if-no-files-found: error
